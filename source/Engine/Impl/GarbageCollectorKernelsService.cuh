@@ -29,4 +29,9 @@ private:
 
     // GPU memory
     bool* _cudaBool = nullptr;
+
+#if defined(ALIEN_APPLE)
+    // The Apple build compacts the objects in spatial order regularly, see cleanupAfterTimestep
+    int _timestepsSinceSpatialCompaction = 0;
+#endif
 };
