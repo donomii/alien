@@ -629,12 +629,30 @@ namespace alien_apple
     struct ExternalMemory
     {};
 
+    // The device executes one operation at a time, whichever host thread issues it. CUDA's legacy default stream, with which
+    // the engine's blocking streams synchronize, gives the same order on the GPU: a copy from the GUI thread waits for the
+    // kernels of the simulation thread, and a kernel waits for running copies.
+    std::recursive_mutex& deviceMutex()
+    {
+        static std::recursive_mutex result;
+        return result;
+    }
+
     void recordOrRun(Stream* stream, std::function<void()> operation)
     {
         if (stream != nullptr && stream->capture != nullptr) {
             stream->capture->operations.emplace_back(std::move(operation));
         } else {
+            std::lock_guard lock(deviceMutex());
             operation();
+        }
+    }
+
+    void copyInDeviceOrder(void* target, void const* source, size_t size)
+    {
+        std::lock_guard lock(deviceMutex());
+        if (size > 0) {
+            std::memmove(target, source, size);
         }
     }
 
@@ -800,6 +818,8 @@ cudaError_t cudaFree(void* pointer)
     if (pointer == nullptr) {
         return cudaSuccess;
     }
+    // Like on the GPU, freeing waits for the running operations, which may still use the memory
+    std::lock_guard lock(alien_apple::deviceMutex());
     auto block = static_cast<char*>(pointer) - AllocationHeader;
     g_allocatedBytes -= *reinterpret_cast<size_t*>(block);
     free(block);
@@ -808,9 +828,7 @@ cudaError_t cudaFree(void* pointer)
 
 cudaError_t cudaMemcpy(void* target, void const* source, size_t size, cudaMemcpyKind)
 {
-    if (size > 0) {
-        std::memmove(target, source, size);
-    }
+    alien_apple::copyInDeviceOrder(target, source, size);
     return cudaSuccess;
 }
 
@@ -822,6 +840,7 @@ cudaError_t cudaMemcpyAsync(void* target, void const* source, size_t size, cudaM
 
 cudaError_t cudaMemset(void* target, int value, size_t size)
 {
+    std::lock_guard lock(alien_apple::deviceMutex());
     if (size > 0) {
         std::memset(target, value, size);
     }
@@ -836,6 +855,7 @@ cudaError_t cudaMemsetAsync(void* target, int value, size_t size, cudaStream_t s
 
 cudaError_t cudaMemset2D(void* target, size_t pitch, int value, size_t width, size_t height)
 {
+    std::lock_guard lock(alien_apple::deviceMutex());
     auto row = static_cast<char*>(target);
     for (size_t y = 0; y < height; ++y, row += pitch) {
         std::memset(row, value, width);
@@ -892,6 +912,8 @@ cudaError_t cudaGraphInstantiate(cudaGraphExec_t* graphExec, cudaGraph_t graph, 
 
 cudaError_t cudaGraphLaunch(cudaGraphExec_t graphExec, cudaStream_t stream)
 {
+    // A graph runs as a whole before operations of other host threads, as on the GPU
+    std::lock_guard lock(alien_apple::deviceMutex());
     for (auto const& operation : graphExec->operations) {
         alien_apple::recordOrRun(stream, operation);
     }

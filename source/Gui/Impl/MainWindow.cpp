@@ -102,6 +102,21 @@ namespace
             SimulationView::get().resize({width, height});
         }
     }
+
+#if defined(__APPLE__)
+    // GLFW reports the cursor in points; ImGui works in framebuffer pixels on macOS (see MainLoopController::process)
+    void cursorPosInPixelsCallback(GLFWwindow* window, double x, double y)
+    {
+        int windowWidth, windowHeight, framebufferWidth, framebufferHeight;
+        glfwGetWindowSize(window, &windowWidth, &windowHeight);
+        glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+        if (windowWidth > 0 && windowHeight > 0) {
+            x *= static_cast<double>(framebufferWidth) / windowWidth;
+            y *= static_cast<double>(framebufferHeight) / windowHeight;
+        }
+        ImGui_ImplGlfw_CursorPosCallback(window, x, y);
+    }
+#endif
 }
 
 _MainWindow::_MainWindow()
@@ -228,6 +243,12 @@ void _MainWindow::initGlfwAndRendering()
     ImGui::CreateContext();
     ImPlot::CreateContext();
     ImGui_ImplGlfw_InitForOther(windowData.window, true);
+#if defined(__APPLE__)
+    glfwSetCursorPosCallback(windowData.window, cursorPosInPixelsCallback);
+    // Without an enter event the backend polls the cursor in points each frame, which would alternate with the pixel
+    // positions; a cursor that is in the window at startup produces no enter event
+    ImGui_ImplGlfw_CursorEnterCallback(windowData.window, GLFW_TRUE);
+#endif
     _RenderingFacade::get()->setup(windowData.window);
 }
 

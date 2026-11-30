@@ -140,6 +140,11 @@ void WindowController::init()
     }
     setWindowIcon(_windowData.window);
 
+#if defined(__APPLE__)
+    // The view is rendered in framebuffer pixels, which differ from the window size in points on Retina displays
+    glfwGetFramebufferSize(_windowData.window, &_startupSize.x, &_startupSize.y);
+#endif
+
     if (!isWindowedMode() && !isDesktopMode()) {
         auto userMode = getUserDefinedResolution();
         _startupSize = {userMode.width, userMode.height};

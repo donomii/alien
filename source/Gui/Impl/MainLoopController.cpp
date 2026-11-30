@@ -69,6 +69,8 @@
 #include <Persister/Interface/PersisterFacade.h>
 #include <GLFW/glfw3.h>
 
+#include "WindowController.h"
+
 namespace
 {
     std::chrono::milliseconds::rep const FadeOutDuration = 500;
@@ -111,6 +113,30 @@ void MainLoopController::process()
 
     _RenderingFacade::get()->newFrame();
     ImGui_ImplGlfw_NewFrame();
+#if defined(__APPLE__)
+    // macOS sizes windows in points, half the pixels on Retina displays. The UI works in pixels as on the other platforms and
+    // scales itself by the content scale factor, so ImGui gets the framebuffer size (the cursor positions are scaled in
+    // MainWindow.cpp).
+    {
+        auto window = WindowController::get().getWindowData().window;
+        int windowWidth, windowHeight, framebufferWidth, framebufferHeight;
+        glfwGetWindowSize(window, &windowWidth, &windowHeight);
+        glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+        if (windowWidth > 0 && windowHeight > 0) {
+            auto& io = ImGui::GetIO();
+            io.DisplaySize = ImVec2(static_cast<float>(framebufferWidth), static_cast<float>(framebufferHeight));
+            io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+
+            // The last position event of the frame counts: the one in pixels, after anything the backend added in points
+            if (glfwGetWindowAttrib(window, GLFW_HOVERED) != 0 || ImGui::IsAnyMouseDown()) {
+                double cursorX, cursorY;
+                glfwGetCursorPos(window, &cursorX, &cursorY);
+                io.AddMousePosEvent(
+                    static_cast<float>(cursorX * framebufferWidth / windowWidth), static_cast<float>(cursorY * framebufferHeight / windowHeight));
+            }
+        }
+    }
+#endif
     ImGui::NewFrame();
 
     //   ImGui::ShowDemoWindow(NULL);

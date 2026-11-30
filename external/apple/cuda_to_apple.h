@@ -427,6 +427,10 @@ namespace alien_apple
     void launch(Stream* stream, void const* kernelKey, dim3 gridSize, dim3 blockSize, std::function<void()> body);
 
     void recordOrRun(Stream* stream, std::function<void()> operation);
+
+    // Copies to or from host memory in device order: after the running kernels, as the legacy default stream of CUDA
+    // orders them
+    void copyInDeviceOrder(void* target, void const* source, size_t size);
 }
 
 using cudaStream_t = alien_apple::Stream*;
@@ -462,13 +466,13 @@ cudaError_t cudaMemset2D(void* target, size_t pitch, int value, size_t width, si
 template <typename T>
 inline cudaError_t cudaMemcpyToSymbol(T& symbol, void const* source, size_t size, size_t offset = 0, cudaMemcpyKind = cudaMemcpyHostToDevice)
 {
-    std::memcpy(reinterpret_cast<char*>(&symbol) + offset, source, size);
+    alien_apple::copyInDeviceOrder(reinterpret_cast<char*>(&symbol) + offset, source, size);
     return cudaSuccess;
 }
 template <typename T>
 inline cudaError_t cudaMemcpyFromSymbol(void* target, T const& symbol, size_t size, size_t offset = 0, cudaMemcpyKind = cudaMemcpyDeviceToHost)
 {
-    std::memcpy(target, reinterpret_cast<char const*>(&symbol) + offset, size);
+    alien_apple::copyInDeviceOrder(target, reinterpret_cast<char const*>(&symbol) + offset, size);
     return cudaSuccess;
 }
 
