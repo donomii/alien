@@ -16,6 +16,14 @@ auto constexpr MAX_CELL_MEMORY_ENTRIES = 32;
 
 auto constexpr WARP_SIZE = 32;
 
+// Threads that process one fluid object together. The Apple build runs the kernels on CPU cores, where a warp
+// collective costs a fiber switch per thread, so one thread processes an object there.
+#if defined(ALIEN_APPLE)
+auto constexpr FLUID_LANES = 1;
+#else
+auto constexpr FLUID_LANES = WARP_SIZE;
+#endif
+
 auto constexpr MAX_FLUID_WARPS_PER_BLOCK = 16;
 
 auto constexpr TIMESTEPS_PER_CELL_FUNCTION = 6;

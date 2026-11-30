@@ -55,8 +55,9 @@ namespace
 {
     void setWindowIcon(GLFWwindow* window)
     {
-        // Wayland has no window icon protocol and GLFW reports an error there, which the error callback turns into an exception.
-        if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND) {
+        // Wayland has no window icon protocol and macOS windows have no icons (the app bundle has one); GLFW reports an error
+        // there, which the error callback turns into an exception.
+        if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND || glfwGetPlatform() == GLFW_PLATFORM_COCOA) {
             return;
         }
 

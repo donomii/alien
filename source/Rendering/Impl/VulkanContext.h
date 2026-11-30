@@ -107,6 +107,9 @@ class VulkanContext
     MAKE_SINGLETON(VulkanContext);
 
 public:
+    // Locates the Vulkan loader for volk and GLFW. Must precede glfwInit, since GLFW looks for the loader during initialization.
+    static VkResult initializeLoader();
+
     // The device whose UUID matches the one of the GPU engine is preferred, so that both can share memory
     void setup(GLFWwindow* window, std::optional<GpuUuid> const& preferredGpu);
     void shutdown();
@@ -130,6 +133,9 @@ public:
     // Whether acceleration structures and ray queries are available, i.e. whether the GPU has ray tracing hardware
     bool isRayTracingSupported() const;
     VkDeviceSize getAccelerationStructureScratchAlignment() const;
+
+    // Without geometry shaders (Apple GPUs) the shaders emulate the geometry stage
+    bool isGeometryShaderSupported() const;
 
     // Buffers with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT get memory that provides a device address
     VulkanBuffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VulkanMemory memory);
@@ -187,6 +193,8 @@ private:
     bool _memorySharingSupported = false;
     bool _largePointsSupported = false;
     bool _rayTracingSupported = false;
+    bool _geometryShaderSupported = false;
+    bool _portabilitySubset = false;
     VkDeviceSize _accelerationStructureScratchAlignment = 256;
     VkDevice _device = VK_NULL_HANDLE;
     uint32_t _queueFamily = 0;

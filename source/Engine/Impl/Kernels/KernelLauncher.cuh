@@ -26,16 +26,25 @@ struct LaunchConfig
 // what makes a crashing or hanging kernel identifiable; the regular path adds nothing to the launch.
 //
 // Call it through the KERNEL macro, which supplies the name for the trace: launchKernel(KERNEL(cudaFoo), config, data).
+#if defined(ALIEN_APPLE)
+// The Apple build runs kernels on the CPU cores (external/apple); the arguments are copied as a GPU launch copies them.
+#define ALIEN_LAUNCH_KERNEL(kernel, config, stream, args) \
+    ::alien_apple::launch( \
+        stream, reinterpret_cast<void const*>(kernel), dim3(config.gridSize), dim3(config.blockSize), [kernel, args...] { kernel(args...); })
+#else
+#define ALIEN_LAUNCH_KERNEL(kernel, config, stream, args) kernel<<<config.gridSize, config.blockSize, 0, stream>>>(args...)
+#endif
+
 template <typename Kernel, typename... Args>
 void launchKernel(char const* name, Kernel kernel, LaunchConfig const& config, cudaStream_t stream, Args const&... args)
 {
     if (!GlobalSettings::get().isDebugMode()) {
-        kernel<<<config.gridSize, config.blockSize, 0, stream>>>(args...);
+        ALIEN_LAUNCH_KERNEL(kernel, config, stream, args);
         return;
     }
     KernelTracer::get().traceBegin(name);
     auto const start = std::chrono::steady_clock::now();
-    kernel<<<config.gridSize, config.blockSize, 0, stream>>>(args...);
+    ALIEN_LAUNCH_KERNEL(kernel, config, stream, args);
     if (stream != nullptr) {
         CHECK_FOR_DEVICE_ERRORS(cudaStreamSynchronize(stream));
     } else {

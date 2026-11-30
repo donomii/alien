@@ -3,6 +3,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #include <unistd.h>
 #endif
 
@@ -70,10 +71,43 @@ namespace
     }
 }
 
+namespace
+{
+    VkResult initializeVulkanLoaderOnce()
+    {
+        auto result = volkInitialize();
+#if defined(__APPLE__)
+        // The Vulkan loader is not in the default library search path on macOS: look next to the executable (app bundle)
+        // and in the Homebrew prefixes
+        if (result != VK_SUCCESS) {
+            for (auto path : {"@executable_path/../Frameworks/libvulkan.1.dylib",
+                              "@executable_path/libvulkan.1.dylib",
+                              "/opt/homebrew/lib/libvulkan.1.dylib",
+                              "/usr/local/lib/libvulkan.1.dylib"}) {
+                if (auto library = dlopen(path, RTLD_NOW | RTLD_LOCAL)) {
+                    if (auto getInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library, "vkGetInstanceProcAddr"))) {
+                        volkInitializeCustom(getInstanceProcAddr);
+                        glfwInitVulkanLoader(getInstanceProcAddr);
+                        return VK_SUCCESS;
+                    }
+                }
+            }
+        }
+#endif
+        return result;
+    }
+}
+
+VkResult VulkanContext::initializeLoader()
+{
+    static VkResult const result = initializeVulkanLoaderOnce();
+    return result;
+}
+
 void VulkanContext::setup(GLFWwindow* window, std::optional<GpuUuid> const& preferredGpu)
 {
     auto withWindow = window != nullptr;
-    if (volkInitialize() != VK_SUCCESS || (withWindow && !glfwVulkanSupported())) {
+    if (initializeLoader() != VK_SUCCESS || (withWindow && !glfwVulkanSupported())) {
         throw std::runtime_error("Vulkan is not supported on this system. Please update your graphics driver.");
     }
     createInstance(withWindow ? getSurfaceExtensions() : std::vector<char const*>());
@@ -185,6 +219,11 @@ bool VulkanContext::isMemorySharingSupported() const
 bool VulkanContext::isRayTracingSupported() const
 {
     return _rayTracingSupported;
+}
+
+bool VulkanContext::isGeometryShaderSupported() const
+{
+    return _geometryShaderSupported;
 }
 
 VkDeviceSize VulkanContext::getAccelerationStructureScratchAlignment() const
@@ -703,8 +742,15 @@ void VulkanContext::createInstance(std::vector<char const*> extensions)
         .engineVersion = VK_MAKE_VERSION(1, 0, 0),
         .apiVersion = ApiVersion,
     };
+    VkInstanceCreateFlags instanceFlags = 0;
+#if defined(__APPLE__)
+    // Vulkan runs on top of Metal (MoltenVK), which the loader only lists for applications that accept portability drivers
+    extensions.emplace_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+    instanceFlags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
     VkInstanceCreateInfo instanceInfo{
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .flags = instanceFlags,
         .pApplicationInfo = &applicationInfo,
         .enabledLayerCount = static_cast<uint32_t>(layers.size()),
         .ppEnabledLayerNames = layers.data(),
@@ -814,7 +860,8 @@ void VulkanContext::selectPhysicalDevice(std::optional<GpuUuid> const& preferred
         auto extensions = getDeviceExtensions(device);
         auto queueFamily = findQueueFamily(device, _surface);
 
-        if (properties.apiVersion < ApiVersion || !queueFamily || features.geometryShader != VK_TRUE
+        // Geometry shaders are emulated where missing (see Shader.cpp), e.g. on Apple GPUs
+        if (properties.apiVersion < ApiVersion || !queueFamily
             || (_surface != VK_NULL_HANDLE && !hasExtension(extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME))) {
             log(Priority::Important, std::string("Vulkan device ") + properties.deviceName + " is not suitable");
             continue;
@@ -826,6 +873,9 @@ void VulkanContext::selectPhysicalDevice(std::optional<GpuUuid> const& preferred
         if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
             score += 100;
         }
+        if (features.geometryShader == VK_TRUE) {
+            score += 10;
+        }
         if (score > bestScore) {
             bestScore = score;
             _physicalDevice = device;
@@ -833,7 +883,7 @@ void VulkanContext::selectPhysicalDevice(std::optional<GpuUuid> const& preferred
         }
     }
     if (_physicalDevice == VK_NULL_HANDLE) {
-        throw std::runtime_error("No graphics device with Vulkan 1.3 and geometry shader support found. Please update your graphics driver.");
+        throw std::runtime_error("No graphics device with Vulkan 1.3 support found. Please update your graphics driver.");
     }
 
     vkGetPhysicalDeviceProperties(_physicalDevice, &_properties);
@@ -841,8 +891,10 @@ void VulkanContext::selectPhysicalDevice(std::optional<GpuUuid> const& preferred
     VkPhysicalDeviceFeatures features;
     vkGetPhysicalDeviceFeatures(_physicalDevice, &features);
     _largePointsSupported = features.largePoints == VK_TRUE;
+    _geometryShaderSupported = features.geometryShader == VK_TRUE;
 
     auto extensions = getDeviceExtensions(_physicalDevice);
+    _portabilitySubset = hasExtension(extensions, "VK_KHR_portability_subset");
     auto sameGpuAsEngine = preferredGpu.has_value() && getDeviceUuid(_physicalDevice) == *preferredGpu;
     _memorySharingSupported = sameGpuAsEngine && hasExtension(extensions, ExternalMemoryExtensionName);
     _rayTracingSupported = isRayTracingAvailable(_physicalDevice, extensions);
@@ -859,6 +911,9 @@ void VulkanContext::selectPhysicalDevice(std::optional<GpuUuid> const& preferred
         log(Priority::Important, "the Vulkan device differs from the CUDA device, rendering data takes the detour over host memory");
     }
     log(Priority::Important, std::string("hardware ray tracing is ") + (_rayTracingSupported ? "available" : "not available"));
+    if (!_geometryShaderSupported) {
+        log(Priority::Important, "geometry shaders are not available and are emulated in the vertex stage");
+    }
 }
 
 void VulkanContext::createDevice()
@@ -872,6 +927,10 @@ void VulkanContext::createDevice()
     }
     if (_rayTracingSupported) {
         extensions.insert(extensions.end(), RayTracingExtensions.begin(), RayTracingExtensions.end());
+    }
+    if (_portabilitySubset) {
+        // Required by the specification for devices that implement only a subset of Vulkan (MoltenVK)
+        extensions.emplace_back("VK_KHR_portability_subset");
     }
 
     float queuePriority = 1.0f;
@@ -902,7 +961,7 @@ void VulkanContext::createDevice()
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         .pNext = &features13,
     };
-    features.features.geometryShader = VK_TRUE;
+    features.features.geometryShader = _geometryShaderSupported ? VK_TRUE : VK_FALSE;
     features.features.largePoints = _largePointsSupported ? VK_TRUE : VK_FALSE;
 
     VkDeviceCreateInfo deviceInfo{

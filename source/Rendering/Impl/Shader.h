@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -74,8 +75,20 @@ public:
     // Binds the pipeline, the uniforms and the textures for the next draw call
     void bind(VkCommandBuffer commandBuffer, PipelineState const& state);
 
+    // Binds and draws the vertices (or the indexed ones) of the given buffers. Required for shaders with a geometry stage,
+    // which is emulated on devices without geometry shaders.
+    void draw(VkCommandBuffer commandBuffer, PipelineState const& state, VkBuffer vertexBuffer, uint64_t numElements, VkBuffer indexBuffer);
+
 private:
     _Shader(std::string_view vertexSource, std::string_view fragmentSource, std::string_view geometrySource);
+
+    struct EmulatedGeometryStage
+    {
+        uint32_t inputVerticesPerPrimitive = 1;
+        uint32_t outputVerticesPerPrimitive = 3;
+        std::vector<uint32_t> attributeLocations;
+        VkDescriptorSetLayout storageSetLayout = VK_NULL_HANDLE;
+    };
 
     void setValue(std::string const& name, void const* data, size_t size);
     VkPipeline getPipeline(PipelineState const& state);
@@ -92,4 +105,5 @@ private:
     std::map<std::string, uint32_t> _samplerBindings;
     std::map<uint32_t, VkImageView> _boundTextures;
     std::set<uint32_t> _vertexInputLocations;
+    std::optional<EmulatedGeometryStage> _emulatedGeometryStage;
 };

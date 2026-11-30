@@ -24,6 +24,11 @@ void _RenderingFacadeImpl::set(RenderingFacade const& instance)
     _instance = instance;
 }
 
+void _RenderingFacadeImpl::prepareGlfwInit()
+{
+    VulkanContext::initializeLoader();
+}
+
 void _RenderingFacadeImpl::setWindowHints()
 {
     // Vulkan renders into a surface of the window instead of an OpenGL context

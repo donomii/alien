@@ -39,14 +39,20 @@ KernelLaunchSettings KernelLaunchSettingsService::deriveFromDevice(int deviceNum
     log(Priority::Unimportant,
         "kernel launch: " + std::to_string(result.numBlocks) + " blocks, " + std::to_string(result.fluidWarpsPerBlock) + " warps per fluid block ("
             + std::to_string(prop.multiProcessorCount) + " multiprocessors, "
-            + std::to_string(getBlocksPerMultiProcessor(result.fluidWarpsPerBlock * WARP_SIZE) * result.fluidWarpsPerBlock) + " resident warps each)");
+            + std::to_string(getBlocksPerMultiProcessor(result.fluidWarpsPerBlock * FLUID_LANES) * result.fluidWarpsPerBlock) + " resident warps each)");
     return result;
 }
 
 int KernelLaunchSettingsService::calcNumBlocks(int multiProcessorCount) const
 {
+#if defined(ALIEN_APPLE)
+    // A multiprocessor is a CPU core here; a few blocks per core balance the load without per-block overhead
+    auto constexpr BlocksPerMultiProcessor = 16;
+    auto constexpr MinBlocks = 64;
+#else
     auto constexpr BlocksPerMultiProcessor = 128;
     auto constexpr MinBlocks = 1024;
+#endif
     return std::max(MinBlocks, multiProcessorCount * BlocksPerMultiProcessor);
 }
 
@@ -54,7 +60,7 @@ std::vector<int> KernelLaunchSettingsService::calcFluidResidentWarps() const
 {
     std::vector<int> result;
     for (int warpsPerBlock = 1; warpsPerBlock <= MAX_FLUID_WARPS_PER_BLOCK; ++warpsPerBlock) {
-        result.emplace_back(getBlocksPerMultiProcessor(warpsPerBlock * WARP_SIZE) * warpsPerBlock);
+        result.emplace_back(getBlocksPerMultiProcessor(warpsPerBlock * FLUID_LANES) * warpsPerBlock);
     }
     return result;
 }

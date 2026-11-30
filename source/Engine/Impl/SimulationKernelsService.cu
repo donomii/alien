@@ -45,7 +45,7 @@ namespace
     LaunchConfig calcFluidLaunchConfig(KernelLaunchSettings const& settings)
     {
         auto const warpsPerBlock = settings.fluidWarpsPerBlock;
-        return LaunchConfig{std::max(1, settings.numBlocks / warpsPerBlock), warpsPerBlock * WARP_SIZE};
+        return LaunchConfig{std::max(1, settings.numBlocks / warpsPerBlock), warpsPerBlock * FLUID_LANES};
     }
 
     // Only energy particles near solids are processed, so a smaller grid avoids the overhead of idle blocks

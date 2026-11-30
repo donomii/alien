@@ -9,12 +9,20 @@
 #include <unistd.h>
 #endif
 
+#ifdef __APPLE__
+extern char** environ;
+#endif
+
 void WebLinkHelper::openInBrowser(std::string const& url)
 {
 #ifdef _WIN32
     ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #else
+#ifdef __APPLE__
+    std::string program = "open";
+#else
     std::string program = "xdg-open";
+#endif
     auto argument = url;
     char* arguments[] = {program.data(), argument.data(), nullptr};
     pid_t processId = 0;

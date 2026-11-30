@@ -27,6 +27,9 @@ public:
     //* Setup and shutdown
     //*********************
 
+    // Locates the Vulkan loader; must be called before glfwInit
+    virtual void prepareGlfwInit() = 0;
+
     // Prepares GLFW for the creation of the window
     virtual void setWindowHints() = 0;
 

@@ -215,6 +215,7 @@ void _MainWindow::initGlfwAndRendering()
 {
     glfwSetErrorCallback(glfwErrorCallback);
 
+    _RenderingFacade::get()->prepareGlfwInit();
     if (!glfwInit()) {
         throw std::runtime_error("Failed to initialize Glfw.");
     }

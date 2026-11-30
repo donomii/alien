@@ -1,5 +1,10 @@
 #include <cstring>
+#include <filesystem>
 #include <iostream>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #include <Base/AlienExceptions.h>
 #include <Base/CrashLogger.h>
@@ -36,10 +41,34 @@ namespace
         }
         return false;
     }
+
+    // ALIEN reads its resources and writes its logs relative to the working directory. Started from Finder, the Dock or
+    // another directory, macOS gives it a different one, so it changes to its own directory when the resources are not there.
+    void changeToExecutableDirectoryIfNeeded()
+    {
+#if defined(__APPLE__)
+        if (std::filesystem::exists(Const::ResourcePath)) {
+            return;
+        }
+        uint32_t size = 0;
+        _NSGetExecutablePath(nullptr, &size);
+        std::string path(size, '\0');
+        if (_NSGetExecutablePath(path.data(), &size) != 0) {
+            return;
+        }
+        std::error_code error;
+        auto directory = std::filesystem::canonical(path.c_str(), error).parent_path();
+        if (!error && std::filesystem::exists(directory / Const::ResourcePath)) {
+            std::filesystem::current_path(directory, error);
+        }
+#endif
+    }
 }
 
 int main(int argc, char** argv)
 {
+    changeToExecutableDirectoryIfNeeded();
+
     auto inDebugMode = hasArgument(argc, argv, "-d");
     auto useInterop = !hasArgument(argc, argv, "--no-interop");
     GlobalSettings::get().setDebugMode(inDebugMode);

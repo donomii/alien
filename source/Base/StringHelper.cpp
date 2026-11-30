@@ -157,10 +157,11 @@ std::string StringHelper::encodeBase64(std::string_view data)
 
     std::string result;
     result.reserve((data.size() + 2) / 3 * 4);
-    for (auto chunk : data | std::views::chunk(3)) {
+    for (size_t chunkStart = 0; chunkStart < data.size(); chunkStart += 3) {
+        auto const chunk = data.substr(chunkStart, 3);
         uint32_t block = 0;
-        for (auto [byteIndex, byte] : std::views::enumerate(chunk)) {
-            block |= static_cast<uint32_t>(static_cast<uint8_t>(byte)) << (16 - 8 * byteIndex);
+        for (size_t byteIndex = 0; byteIndex < chunk.size(); ++byteIndex) {
+            block |= static_cast<uint32_t>(static_cast<uint8_t>(chunk[byteIndex])) << (16 - 8 * byteIndex);
         }
         for (auto charIndex : std::views::iota(0, 4)) {
             result.push_back(charIndex <= std::ssize(chunk) ? Alphabet[(block >> (18 - 6 * charIndex)) & 0x3f] : '=');

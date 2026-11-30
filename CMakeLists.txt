@@ -21,6 +21,15 @@ endif()
 
 option(USE_HIP "Build the GPU engine with HIP for AMD GPUs instead of CUDA" OFF)
 
+# Apple Silicon has neither CUDA nor HIP. The engine's .cu sources are compiled as C++ against the compat layer in
+# external/apple, which runs the kernels on the CPU cores.
+if(APPLE)
+  set(_ALIEN_APPLE_DEFAULT ON)
+else()
+  set(_ALIEN_APPLE_DEFAULT OFF)
+endif()
+option(ALIEN_APPLE "Build the engine for Apple Silicon (kernels run on the CPU cores)" ${_ALIEN_APPLE_DEFAULT})
+
 set(CMAKE_CXX_STANDARD 23)
 
 # This project does not use C++20 modules. Disabling the module dependency scan
@@ -41,6 +50,8 @@ if(USE_HIP)
   # -ffast-math is a GCC/clang gcc-driver flag; clang-cl uses /clang:-ffast-math.
   # Defer the flag until after project() where CMAKE_HIP_COMPILER_FRONTEND_VARIANT
   # is known (set below after enable_language(HIP)).
+elseif(ALIEN_APPLE)
+  # No device compiler: see the ALIEN_APPLE block after project()
 else()
   # Default CUDA target architectures
   # DIAGNOSTIC: 120 (Blackwell) added to check whether the hanging constructor kernel is an artifact of the PTX JIT
@@ -57,11 +68,37 @@ else()
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo --use-local-env -use_fast_math")
 endif()
 
-project(alien-project LANGUAGES C CXX)
+if(ALIEN_APPLE)
+  project(alien-project LANGUAGES C CXX ASM)
+else()
+  project(alien-project LANGUAGES C CXX)
+endif()
 if(WIN32)
     enable_language(RC)
 endif()
-if(USE_HIP)
+if(ALIEN_APPLE)
+  # Compat runtime: CUDA API, kernel launches over the CPU cores, fibers for block barriers
+  add_library(AppleCudaRuntime STATIC
+      external/apple/runtime/AppleCudaRuntime.cpp
+      external/apple/runtime/ContextSwitch.S)
+  target_include_directories(AppleCudaRuntime PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}/external/apple/compat
+      ${CMAKE_CURRENT_SOURCE_DIR}/external/apple)
+  # The subdir CMakeLists link the bare "cudart" target
+  add_library(cudart INTERFACE)
+  target_link_libraries(cudart INTERFACE AppleCudaRuntime)
+
+  # The compat headers shadow the CUDA toolkit headers and the vendored external/cuda/helper_cuda.h
+  include_directories(BEFORE
+      ${CMAKE_CURRENT_SOURCE_DIR}/external/apple/compat
+      ${CMAKE_CURRENT_SOURCE_DIR}/external/apple)
+  add_compile_definitions(ALIEN_APPLE)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/external/apple/cuda_to_apple.h>)
+  # Device code reinterprets floats as ints for atomics and relies on GPU math semantics
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-strict-aliasing>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-math-errno> $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=fast>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-mcpu=native>)
+elseif(USE_HIP)
   enable_language(HIP)
   list(REMOVE_DUPLICATES CMAKE_HIP_ARCHITECTURES)
   # The custom Windows link commands below embed the offload targets literally, so
@@ -215,7 +252,7 @@ elseif(MSVC AND USE_HIP)
     # Suppress clang-cl "argument unused" warnings for flags added by subdirs
     # (e.g. /MP, /bigobj from target_compile_options in subdir CMakeLists).
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-command-line-argument>)
-elseif(NOT USE_HIP)
+elseif(NOT USE_HIP AND NOT ALIEN_APPLE)
     # Linux GCC/clang++ CUDA build: treat warnings as errors.
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Werror>)
 endif()
@@ -233,6 +270,16 @@ endif()
 # device-linked as one unit -- mirroring the CUDA path's
 # CUDA_SEPARABLE_COMPILATION + CUDA_RESOLVE_DEVICE_SYMBOLS. A no-op on CUDA.
 function(alien_mark_hip_target target)
+    if(ALIEN_APPLE)
+        get_target_property(_srcs ${target} SOURCES)
+        foreach(_src ${_srcs})
+            if(_src MATCHES "\\.cu$")
+                # clang would otherwise take the .cu extension for CUDA
+                set_source_files_properties(${_src} TARGET_DIRECTORY ${target} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++")
+            endif()
+        endforeach()
+        target_link_libraries(${target} AppleCudaRuntime)
+    endif()
     if(USE_HIP)
         get_target_property(_srcs ${target} SOURCES)
         if(_srcs)

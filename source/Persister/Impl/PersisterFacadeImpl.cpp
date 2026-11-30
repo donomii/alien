@@ -24,6 +24,10 @@ void _PersisterFacadeImpl::setup()
 
 void _PersisterFacadeImpl::shutdown()
 {
+    // Not set up when the start of the application failed before; the destructor still runs at exit
+    if (!_worker) {
+        return;
+    }
     _worker->shutdown();
     for (int i = 0; i < MaxWorkerThreads; ++i) {
         if (_thread[i]) {

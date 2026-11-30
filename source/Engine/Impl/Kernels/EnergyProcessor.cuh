@@ -28,7 +28,11 @@ public:
     __inline__ __device__ static void provideExternalEnergyForSources(SimulationData& data);
 
 private:
+#if defined(ALIEN_APPLE)
+    static auto constexpr SolidScanGroupSize = 1;  // see FLUID_LANES
+#else
     static auto constexpr SolidScanGroupSize = 8;
+#endif
     using SolidScanGroup = cg::thread_block_tile<SolidScanGroupSize>;
 
     struct ConnectionHit

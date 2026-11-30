@@ -143,8 +143,8 @@ namespace
 
 __inline__ __device__ void ObjectProcessor::calcFluidForces_reconnectCells_correctOverlap(SimulationData& data)
 {
-    auto const warp = cg::tiled_partition<WARP_SIZE>(cg::this_thread_block());
-    auto const warpIndexInBlock = toInt(threadIdx.x) / WARP_SIZE;
+    auto const warp = cg::tiled_partition<FLUID_LANES>(cg::this_thread_block());
+    auto const warpIndexInBlock = toInt(threadIdx.x) / FLUID_LANES;
 
     auto& objects = data.entities.objects;
     auto const partition = calcWarpPartition(objects.getNumEntries());
@@ -354,7 +354,7 @@ __inline__ __device__ void ObjectProcessor::calcFluidForces_reconnectCells_corre
 
 __inline__ __device__ void ObjectProcessor::calcFluidBoundaryForces(SimulationData& data)
 {
-    auto const warp = cg::tiled_partition<WARP_SIZE>(cg::this_thread_block());
+    auto const warp = cg::tiled_partition<FLUID_LANES>(cg::this_thread_block());
 
     auto& objects = data.entities.objects;
     auto const partition = calcWarpPartition(objects.getNumEntries());

@@ -10,6 +10,7 @@ class _RenderingFacadeImpl : public _RenderingFacade
 public:
     static void set(RenderingFacade const& instance);
 
+    void prepareGlfwInit() override;
     void setWindowHints() override;
     void setup(GLFWwindow* window) override;
     void setupSimulationRendering(ImFont* labelFont) override;

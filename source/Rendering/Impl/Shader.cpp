@@ -1,6 +1,7 @@
 #include "Shader.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -152,6 +153,221 @@ namespace
         return result;
     }
 
+    // Devices without geometry shaders (Metal through MoltenVK) get the vertex and geometry stage merged into one vertex
+    // shader. It is drawn as a triangle list with a fixed number of vertices per input primitive: each invocation fetches the
+    // vertices of its primitive from the vertex and index buffers bound as storage buffers, runs the original vertex stage for
+    // each of them and then the geometry stage, and keeps the outputs of the emitted vertex that corresponds to its own
+    // triangle list vertex. The triangle strips of the geometry stage are split into the triangles of the list; triangles
+    // spanning two strips are dropped.
+    struct LoweredGeometryStage
+    {
+        std::string vertexSource;
+        uint32_t inputVerticesPerPrimitive = 1;
+        uint32_t outputVerticesPerPrimitive = 3;
+        std::vector<uint32_t> attributeLocations;
+    };
+
+    LoweredGeometryStage lowerGeometryStage(std::string_view vertexSource, std::string_view geometrySource)
+    {
+        static std::regex const versionRegex(R"(^\s*#version\s+.*$)");
+        static std::regex const extensionRegex(R"(^\s*#extension\s+.*$)");
+        static std::regex const uniformRegex(R"(^\s*uniform\s+(\w+)\s+(\w+)\s*;.*$)");
+        static std::regex const attributeRegex(R"(^\s*layout\s*\(\s*location\s*=\s*(\d+)\s*\)\s*in\s+(\w+)\s+(\w+)\s*;.*$)");
+        static std::regex const outputRegex(R"(^\s*((?:flat|smooth|noperspective)\s+)?out\s+(\w+)\s+(\w+)\s*;.*$)");
+        static std::regex const arrayInputRegex(R"(^\s*((?:flat|smooth|noperspective)\s+)?in\s+(\w+)\s+(\w+)\s*\[\s*\d*\s*\]\s*;.*$)");
+        static std::regex const inputPrimitiveRegex(R"(^\s*layout\s*\(\s*(points|lines|triangles)\s*\)\s*in\s*;.*$)");
+        static std::regex const outputPrimitiveRegex(R"(^\s*layout\s*\(\s*triangle_strip\s*,\s*max_vertices\s*=\s*(\d+)\s*\)\s*out\s*;.*$)");
+        static std::regex const mainRegex(R"(\bmain\s*\()");
+        static std::regex const positionRegex(R"(\bgl_Position\b)");
+        static std::regex const inputPositionRegex(R"(gl_in\s*\[([^\]]*)\]\s*\.\s*gl_Position)");
+        static std::regex const emitRegex(R"(\bEmitVertex\s*\()");
+        static std::regex const endRegex(R"(\bEndPrimitive\s*\()");
+
+        struct Variable
+        {
+            std::string type;
+            std::string name;
+        };
+        LoweredGeometryStage result;
+        std::vector<std::string> extensions;
+        std::vector<std::pair<std::string, std::string>> uniforms;  // type, name
+        std::vector<std::pair<uint32_t, Variable>> attributes;
+        std::vector<Variable> vertexOutputs;
+        std::vector<Variable> geometryInputs;
+        std::vector<std::pair<std::string, Variable>> geometryOutputs;  // qualifier, variable
+        std::vector<std::string> vertexBody;
+        std::vector<std::string> geometryBody;
+        auto maxVertices = 0;
+
+        auto addUniform = [&](std::smatch const& match) {
+            if (std::ranges::none_of(uniforms, [&](auto const& uniform) { return uniform.second == match[2].str(); })) {
+                uniforms.emplace_back(match[1].str(), match[2].str());
+            }
+        };
+
+        for (auto const& line : splitLines(vertexSource)) {
+            std::smatch match;
+            if (std::regex_match(line, versionRegex)) {
+                continue;
+            } else if (std::regex_match(line, extensionRegex)) {
+                extensions.emplace_back(line);
+            } else if (std::regex_match(line, match, uniformRegex)) {
+                addUniform(match);
+            } else if (std::regex_match(line, match, attributeRegex)) {
+                attributes.emplace_back(static_cast<uint32_t>(std::stoul(match[1].str())), Variable{match[2].str(), match[3].str()});
+            } else if (std::regex_match(line, match, outputRegex)) {
+                vertexOutputs.emplace_back(Variable{match[2].str(), match[3].str()});
+            } else {
+                vertexBody.emplace_back(line);
+            }
+        }
+        for (auto const& line : splitLines(geometrySource)) {
+            std::smatch match;
+            if (std::regex_match(line, versionRegex)) {
+                continue;
+            } else if (std::regex_match(line, extensionRegex)) {
+                extensions.emplace_back(line);
+            } else if (std::regex_match(line, match, uniformRegex)) {
+                addUniform(match);
+            } else if (std::regex_match(line, match, inputPrimitiveRegex)) {
+                auto primitive = match[1].str();
+                result.inputVerticesPerPrimitive = primitive == "points" ? 1 : (primitive == "lines" ? 2 : 3);
+            } else if (std::regex_match(line, match, outputPrimitiveRegex)) {
+                maxVertices = std::stoi(match[1].str());
+            } else if (std::regex_match(line, match, arrayInputRegex)) {
+                geometryInputs.emplace_back(Variable{match[2].str(), match[3].str()});
+            } else if (std::regex_match(line, match, outputRegex)) {
+                geometryOutputs.emplace_back(match[1].str(), Variable{match[2].str(), match[3].str()});
+            } else {
+                geometryBody.emplace_back(line);
+            }
+        }
+        if (maxVertices < 3) {
+            throw std::runtime_error("A geometry shader without triangle strip output cannot be emulated.");
+        }
+        result.outputVerticesPerPrimitive = static_cast<uint32_t>(3 * (maxVertices - 2));
+
+        auto const inputs = std::to_string(result.inputVerticesPerPrimitive);
+        std::string source = "#version 450\n";
+        for (auto const& extension : extensions) {
+            source += extension + "\n";
+        }
+        for (auto const& [type, name] : uniforms) {
+            source += "uniform " + type + " " + name + ";\n";
+        }
+        source += "uniform int alienIndexed;\nuniform int alienVertexStride;\n";
+        for (auto const& [location, attribute] : attributes) {
+            source += "uniform int alienAttributeOffset" + std::to_string(location) + ";\n";
+            result.attributeLocations.emplace_back(location);
+        }
+        source += "layout(std430, set = 1, binding = 0) readonly buffer AlienVertexBuffer { uint alienVertexWords[]; };\n";
+        source += "layout(std430, set = 1, binding = 1) readonly buffer AlienIndexBuffer { uint alienIndexWords[]; };\n";
+
+        // Vertex stage: attributes and outputs become globals, the outputs and gl_Position under names of their own
+        for (auto const& [location, attribute] : attributes) {
+            source += attribute.type + " " + attribute.name + ";\n";
+        }
+        for (auto const& output : vertexOutputs) {
+            source += output.type + " alienVs_" + output.name + ";\n";
+        }
+        source += "vec4 alienVsPosition;\n";
+        for (auto line : vertexBody) {
+            for (auto const& output : vertexOutputs) {
+                line = std::regex_replace(line, std::regex("\\b" + output.name + "\\b"), "alienVs_" + output.name);
+            }
+            line = std::regex_replace(line, positionRegex, "alienVsPosition");
+            line = std::regex_replace(line, mainRegex, "alienVertexMain(");
+            source += line + "\n";
+        }
+
+        // Geometry stage
+        for (auto const& [qualifier, output] : geometryOutputs) {
+            source += qualifier + "out " + output.type + " " + output.name + ";\n";
+        }
+        for (auto const& input : geometryInputs) {
+            source += input.type + " " + input.name + "[" + inputs + "];\n";
+        }
+        source += "vec4 alienInPosition[" + inputs + "];\n";
+        source += "int alienEmitCount = 0;\nint alienStrip = 0;\nint alienTarget = 0;\nint alienTriangle = 0;\n";
+        source += "int alienStripA = -1;\nint alienStripB = -2;\nbool alienCaptured = false;\n";
+        for (auto const& [qualifier, output] : geometryOutputs) {
+            source += output.type + " alienSaved_" + output.name + ";\n";
+        }
+        source += "vec4 alienSavedPosition;\n";
+        source += "void alienEmitVertex()\n{\n";
+        source += "    if (alienEmitCount == alienTriangle) { alienStripA = alienStrip; }\n";
+        source += "    if (alienEmitCount == alienTriangle + 2) { alienStripB = alienStrip; }\n";
+        source += "    if (alienEmitCount == alienTarget) {\n        alienCaptured = true;\n        alienSavedPosition = gl_Position;\n";
+        for (auto const& [qualifier, output] : geometryOutputs) {
+            source += "        alienSaved_" + output.name + " = " + output.name + ";\n";
+        }
+        source += "    }\n    ++alienEmitCount;\n}\n";
+        source += "void alienEndPrimitive()\n{\n    ++alienStrip;\n}\n";
+        for (auto line : geometryBody) {
+            line = std::regex_replace(line, inputPositionRegex, "alienInPosition[$1]");
+            line = std::regex_replace(line, emitRegex, "alienEmitVertex(");
+            line = std::regex_replace(line, endRegex, "alienEndPrimitive(");
+            line = std::regex_replace(line, mainRegex, "alienGeometryMain(");
+            source += line + "\n";
+        }
+
+        auto readWord = [](std::string const& index) { return "alienVertexWords[base + uint(" + index + ")]"; };
+        auto decode = [&](Variable const& attribute, uint32_t location) {
+            auto offset = "alienAttributeOffset" + std::to_string(location) + " / 4";
+            auto component = [&](int index) {
+                auto word = readWord(offset + " + " + std::to_string(index));
+                if (attribute.type.starts_with("i") || attribute.type == "int") {
+                    return "int(" + word + ")";
+                }
+                if (attribute.type.starts_with("u")) {
+                    return word;
+                }
+                return "uintBitsToFloat(" + word + ")";
+            };
+            auto numComponents = attribute.type.ends_with("2") ? 2 : (attribute.type.ends_with("3") ? 3 : (attribute.type.ends_with("4") ? 4 : 1));
+            std::string value = component(0);
+            for (int index = 1; index < numComponents; ++index) {
+                value += ", " + component(index);
+            }
+            return attribute.name + " = " + (numComponents > 1 ? attribute.type + "(" + value + ")" : value) + ";";
+        };
+
+        auto const perPrimitive = std::to_string(result.outputVerticesPerPrimitive);
+        source += "void main()\n{\n";
+        source += "    int primitive = gl_VertexIndex / " + perPrimitive + ";\n";
+        source += "    int corner = gl_VertexIndex % " + perPrimitive + ";\n";
+        source += "    alienTriangle = corner / 3;\n";
+        source += "    int cornerInTriangle = corner % 3;\n";
+        // Every second triangle of a strip has its first two vertices swapped to keep the winding of the strip
+        source += "    alienTarget = alienTriangle + ((alienTriangle % 2 == 1 && cornerInTriangle < 2) ? 1 - cornerInTriangle : cornerInTriangle);\n";
+        source += "    for (int j = 0; j < " + inputs + "; ++j) {\n";
+        source += "        uint vertexIndex = alienIndexed != 0 ? alienIndexWords[primitive * " + inputs + " + j] : uint(primitive * " + inputs + " + j);\n";
+        source += "        uint base = vertexIndex * uint(alienVertexStride) / 4u;\n";
+        for (auto const& [location, attribute] : attributes) {
+            source += "        " + decode(attribute, location) + "\n";
+        }
+        source += "        alienVertexMain();\n";
+        source += "        alienInPosition[j] = alienVsPosition;\n";
+        for (auto const& output : vertexOutputs) {
+            if (std::ranges::any_of(geometryInputs, [&](auto const& input) { return input.name == output.name; })) {
+                source += "        " + output.name + "[j] = alienVs_" + output.name + ";\n";
+            }
+        }
+        source += "    }\n";
+        source += "    alienGeometryMain();\n";
+        source += "    if (alienCaptured && alienStripA == alienStripB) {\n";
+        for (auto const& [qualifier, output] : geometryOutputs) {
+            source += "        " + output.name + " = alienSaved_" + output.name + ";\n";
+        }
+        source += "        gl_Position = alienSavedPosition;\n";
+        source += "    } else {\n";
+        source += "        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);  // outside the clip volume\n";
+        source += "    }\n}\n";
+
+        result.vertexSource = source;
+        return result;
+    }
+
     struct VertexInputDescription
     {
         uint32_t stride = 0;
@@ -277,12 +493,16 @@ _Shader::~_Shader()
                           pipelines = _pipelines,
                           pipelineLayout = _pipelineLayout,
                           descriptorSetLayout = _descriptorSetLayout,
+                          storageSetLayout = _emulatedGeometryStage ? _emulatedGeometryStage->storageSetLayout : VK_NULL_HANDLE,
                           modules = _modules] {
         for (auto const& pipeline : pipelines | std::views::values) {
             vkDestroyPipeline(device, pipeline, nullptr);
         }
         vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
         vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
+        if (storageSetLayout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device, storageSetLayout, nullptr);
+        }
         for (auto const& module : modules | std::views::values) {
             vkDestroyShaderModule(device, module, nullptr);
         }
@@ -365,7 +585,16 @@ _Shader::_Shader(std::string_view vertexSource, std::string_view fragmentSource,
 
     std::vector<std::string_view> sources{vertexSource};
     std::vector<VkShaderStageFlagBits> stages{VK_SHADER_STAGE_VERTEX_BIT};
-    if (!geometrySource.empty()) {
+    LoweredGeometryStage lowered;
+    if (!geometrySource.empty() && !context.isGeometryShaderSupported()) {
+        lowered = lowerGeometryStage(vertexSource, geometrySource);
+        sources.front() = lowered.vertexSource;
+        _emulatedGeometryStage = EmulatedGeometryStage{
+            .inputVerticesPerPrimitive = lowered.inputVerticesPerPrimitive,
+            .outputVerticesPerPrimitive = lowered.outputVerticesPerPrimitive,
+            .attributeLocations = lowered.attributeLocations,
+        };
+    } else if (!geometrySource.empty()) {
         sources.emplace_back(geometrySource);
         stages.emplace_back(VK_SHADER_STAGE_GEOMETRY_BIT);
     }
@@ -413,15 +642,89 @@ _Shader::_Shader(std::string_view vertexSource, std::string_view fragmentSource,
     };
     checkVkResult(vkCreateDescriptorSetLayout(device, &setLayoutInfo, nullptr, &_descriptorSetLayout), "vkCreateDescriptorSetLayout");
 
+    std::vector<VkDescriptorSetLayout> setLayouts{_descriptorSetLayout};
+    if (_emulatedGeometryStage) {
+        // Set 1: vertex and index buffer read by the lowered geometry stage
+        std::array<VkDescriptorSetLayoutBinding, 2> storageBindings{
+            VkDescriptorSetLayoutBinding{
+                .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT},
+            VkDescriptorSetLayoutBinding{
+                .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT},
+        };
+        VkDescriptorSetLayoutCreateInfo storageLayoutInfo{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = static_cast<uint32_t>(storageBindings.size()),
+            .pBindings = storageBindings.data(),
+        };
+        checkVkResult(
+            vkCreateDescriptorSetLayout(device, &storageLayoutInfo, nullptr, &_emulatedGeometryStage->storageSetLayout), "vkCreateDescriptorSetLayout");
+        setLayouts.emplace_back(_emulatedGeometryStage->storageSetLayout);
+    }
+
     VkPushConstantRange pushConstantRange{.stageFlags = _stages, .offset = 0, .size = program.uniformBlockSize};
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1,
-        .pSetLayouts = &_descriptorSetLayout,
+        .setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
+        .pSetLayouts = setLayouts.data(),
         .pushConstantRangeCount = program.uniformBlockSize > 0 ? 1u : 0u,
         .pPushConstantRanges = &pushConstantRange,
     };
     checkVkResult(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &_pipelineLayout), "vkCreatePipelineLayout");
+}
+
+void _Shader::draw(VkCommandBuffer commandBuffer, PipelineState const& state, VkBuffer vertexBuffer, uint64_t numElements, VkBuffer indexBuffer)
+{
+    if (numElements == 0) {
+        return;
+    }
+    if (!_emulatedGeometryStage) {
+        bind(commandBuffer, state);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer, &offset);
+        if (indexBuffer != VK_NULL_HANDLE) {
+            vkCmdBindIndexBuffer(commandBuffer, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(numElements), 1, 0, 0, 0);
+        } else {
+            vkCmdDraw(commandBuffer, static_cast<uint32_t>(numElements), 1, 0, 0);
+        }
+        return;
+    }
+
+    // The lowered geometry stage reads the attributes itself, at the offsets of the vertex layout
+    auto vertexInput = getVertexInputDescription(state.vertexLayout);
+    setInt("alienIndexed", indexBuffer != VK_NULL_HANDLE ? 1 : 0);
+    setInt("alienVertexStride", static_cast<int>(vertexInput.stride));
+    for (auto location : _emulatedGeometryStage->attributeLocations) {
+        auto attribute = std::ranges::find_if(vertexInput.attributes, [&](auto const& candidate) { return candidate.location == location; });
+        if (attribute == vertexInput.attributes.end()) {
+            throw std::runtime_error("The vertex layout lacks an attribute of the shader.");
+        }
+        setInt("alienAttributeOffset" + std::to_string(location), static_cast<int>(attribute->offset));
+    }
+    bind(commandBuffer, state);
+
+    auto& context = VulkanContext::get();
+    auto descriptorSet = context.allocateFrameDescriptorSet(_emulatedGeometryStage->storageSetLayout);
+    std::array<VkDescriptorBufferInfo, 2> bufferInfos{
+        VkDescriptorBufferInfo{.buffer = vertexBuffer, .offset = 0, .range = VK_WHOLE_SIZE},
+        VkDescriptorBufferInfo{.buffer = indexBuffer != VK_NULL_HANDLE ? indexBuffer : vertexBuffer, .offset = 0, .range = VK_WHOLE_SIZE},
+    };
+    std::array<VkWriteDescriptorSet, 2> writes;
+    for (uint32_t binding = 0; binding < writes.size(); ++binding) {
+        writes.at(binding) = VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = descriptorSet,
+            .dstBinding = binding,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &bufferInfos.at(binding),
+        };
+    }
+    vkUpdateDescriptorSets(context.getDevice(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, _pipelineLayout, 1, 1, &descriptorSet, 0, nullptr);
+
+    auto numPrimitives = numElements / _emulatedGeometryStage->inputVerticesPerPrimitive;
+    vkCmdDraw(commandBuffer, static_cast<uint32_t>(numPrimitives * _emulatedGeometryStage->outputVerticesPerPrimitive), 1, 0, 0);
 }
 
 void _Shader::setValue(std::string const& name, void const* data, size_t size)
@@ -460,7 +763,7 @@ VkPipeline _Shader::getPipeline(PipelineState const& state)
     };
     VkPipelineInputAssemblyStateCreateInfo inputAssemblyInfo{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-        .topology = state.topology,
+        .topology = _emulatedGeometryStage ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : state.topology,
     };
     VkPipelineViewportStateCreateInfo viewportInfo{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,

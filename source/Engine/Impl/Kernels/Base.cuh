@@ -79,11 +79,11 @@ __device__ __inline__ PartitionData calcBlockPartition(uint64_t numEntities)
 }
 
 // Splits the entities over the warps of the grid instead of its blocks, for kernels where one warp handles one
-// entity cooperatively. Requires blockDim.x to be a multiple of the warp size.
+// entity cooperatively. Requires blockDim.x to be a multiple of the warp size (FLUID_LANES threads).
 __device__ __inline__ PartitionData calcWarpPartition(uint64_t numEntities)
 {
-    auto const numWarpsPerBlock = toInt(blockDim.x) / WARP_SIZE;
-    auto const warpIndex = toInt(blockIdx.x) * numWarpsPerBlock + toInt(threadIdx.x) / WARP_SIZE;
+    auto const numWarpsPerBlock = toInt(blockDim.x) / FLUID_LANES;
+    auto const warpIndex = toInt(blockIdx.x) * numWarpsPerBlock + toInt(threadIdx.x) / FLUID_LANES;
     auto const numWarps = toInt(gridDim.x) * numWarpsPerBlock;
 
     PartitionData result;
