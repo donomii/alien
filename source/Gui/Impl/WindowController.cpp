@@ -20,6 +20,17 @@ namespace
     auto const DesktopMode = std::string("desktop");
     auto constexpr MinWindowSize = 100;
 
+    // On macOS a GLFW window with a monitor takes the display exclusively, outside the window manager (no Spaces, no other
+    // windows on top). There the desktop mode is a maximized regular window instead, and ALIEN starts in a window; the green
+    // title bar button still offers the native full screen.
+#if defined(__APPLE__)
+    auto constexpr DesktopModeIsMaximizedWindow = true;
+    auto const DefaultMode = WindowedMode;
+#else
+    auto constexpr DesktopModeIsMaximizedWindow = false;
+    auto const DefaultMode = DesktopMode;
+#endif
+
     GLFWvidmode convert(std::string const& mode)
     {
         std::vector<std::string> modeParts;
@@ -85,7 +96,7 @@ namespace
 void WindowController::init()
 {
     auto& settings = GlobalSettings::get();
-    _mode = settings.getValue("settings.display.mode", DesktopMode);
+    _mode = settings.getValue("settings.display.mode", DefaultMode);
     auto storedSize = IntVector2D{
         settings.getValue("settings.display.window width", _sizeInWindowedMode.x), settings.getValue("settings.display.window height", _sizeInWindowedMode.y)};
     if (storedSize.x >= MinWindowSize && storedSize.y >= MinWindowSize) {
@@ -110,6 +121,12 @@ void WindowController::init()
 
             // The console window, which Windows Terminal opens with a delay, would otherwise cover the window. Full screen windows stay on top anyway.
             glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+            return glfwCreateWindow(_sizeInWindowedMode.x, _sizeInWindowedMode.y, "alien", nullptr, nullptr);
+        } else if (isDesktopMode() && DesktopModeIsMaximizedWindow) {
+            log(Priority::Important, "set maximized window mode");
+            _startupSize = {_windowData.mode->width, _windowData.mode->height};
+            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+            glfwWindowHint(GLFW_MAXIMIZED, GLFW_TRUE);
             return glfwCreateWindow(_sizeInWindowedMode.x, _sizeInWindowedMode.y, "alien", nullptr, nullptr);
         } else {
             log(Priority::Important, "set full screen mode");
@@ -210,10 +227,15 @@ void WindowController::setMode(std::string const& mode)
     _mode = mode;
 }
 
+bool WindowController::isMonitorMode() const
+{
+    return _mode != WindowedMode && !(_mode == DesktopMode && DesktopModeIsMaximizedWindow);
+}
+
 void WindowController::hideWindow()
 {
     // GLFW ignores hiding a full screen window, so it has to leave full screen first
-    if (!isWindowedMode()) {
+    if (isMonitorMode()) {
         applyMode(WindowedMode);
     }
     glfwIconifyWindow(_windowData.window);
@@ -225,7 +247,7 @@ void WindowController::showWindow()
     glfwShowWindow(_windowData.window);
     glfwRestoreWindow(_windowData.window);
     if (!isWindowedMode()) {
-        applyMode(_mode);
+        applyMode(_mode);  // also maximizes the window again after the restore
     }
     glfwFocusWindow(_windowData.window);
 }
@@ -240,10 +262,25 @@ void WindowController::applyMode(std::string const& mode)
 {
     GLFWmonitor* primaryMonitor = glfwGetPrimaryMonitor();
 
+    auto leaveMonitor = [&] {
+        if (glfwGetWindowMonitor(_windowData.window) != nullptr) {
+            GLFWvidmode const* desktopVideoMode = glfwGetVideoMode(primaryMonitor);
+            glfwSetWindowMonitor(_windowData.window, nullptr, 0, 0, _sizeInWindowedMode.x, _sizeInWindowedMode.y, desktopVideoMode->refreshRate);
+        }
+    };
     if (mode == WindowedMode) {
         log(Priority::Important, "set windowed mode");
-        GLFWvidmode const* desktopVideoMode = glfwGetVideoMode(primaryMonitor);
-        glfwSetWindowMonitor(_windowData.window, nullptr, 0, 0, _sizeInWindowedMode.x, _sizeInWindowedMode.y, desktopVideoMode->refreshRate);
+        if (DesktopModeIsMaximizedWindow && glfwGetWindowMonitor(_windowData.window) == nullptr) {
+            glfwRestoreWindow(_windowData.window);
+            glfwSetWindowSize(_windowData.window, _sizeInWindowedMode.x, _sizeInWindowedMode.y);
+        } else {
+            GLFWvidmode const* desktopVideoMode = glfwGetVideoMode(primaryMonitor);
+            glfwSetWindowMonitor(_windowData.window, nullptr, 0, 0, _sizeInWindowedMode.x, _sizeInWindowedMode.y, desktopVideoMode->refreshRate);
+        }
+    } else if (mode == DesktopMode && DesktopModeIsMaximizedWindow) {
+        log(Priority::Important, "set maximized window mode");
+        leaveMonitor();
+        glfwMaximizeWindow(_windowData.window);
     } else if (mode == DesktopMode) {
         log(Priority::Important, "set full screen mode with " + createLogString(*_desktopVideoMode));
         glfwSetWindowMonitor(_windowData.window, primaryMonitor, 0, 0, _desktopVideoMode->width, _desktopVideoMode->height, _desktopVideoMode->refreshRate);

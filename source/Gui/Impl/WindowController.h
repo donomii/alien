@@ -24,6 +24,9 @@ public:
     void setWindowedMode();
 
     bool isDesktopMode();
+
+    // Whether the window occupies a monitor exclusively (full screen outside the window manager)
+    bool isMonitorMode() const;
     void setDesktopMode();
 
     GLFWvidmode getUserDefinedResolution();
