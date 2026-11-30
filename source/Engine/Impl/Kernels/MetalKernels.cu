@@ -122,6 +122,38 @@ namespace
     };
     static_assert(sizeof(MetalForceFieldArgs) % 8 == 0);
 
+    // Arguments of the per-object physics kernels (connection forces, Verlet integration, tearing, friction)
+    struct MetalPhysicsArgs
+    {
+        int64_t cpuToGpu;
+        uint64_t objects;        // Object** array
+        uint64_t operations;     // StructuralOperation array
+        uint64_t numOperations;  // int*
+        int operationCapacity;
+        uint32_t numObjects;
+
+        int worldSizeX;
+        int worldSizeY;
+        float worldSizeFloatX;
+        float worldSizeFloatY;
+        float invWorldSizeX;
+        float invWorldSizeY;
+
+        float timestepSize;
+        float friction;
+        int numLayers;
+        int calcAngularForces;
+        float maxBindingDistance[MAX_COLORS];
+
+        int objPos, objVel, objStiffness, objNumConnections, objFlags, objColor, objTemp1, objTemp2;
+        int objConnections, connectionStride, connectionDistance, connectionAngle;
+        int operationStride, opType, opObject1, opObject2, opTypeDelConnection;
+        int padding;
+
+        MetalLayer layers[MAX_LAYERS];  // value and enabled: friction
+    };
+    static_assert(sizeof(MetalPhysicsArgs) % 8 == 0);
+
     char const* const MetalSource = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
@@ -744,6 +776,236 @@ kernel void applyForceFields(constant MetalForceFieldArgs& a [[buffer(0)]], uint
         at<float2>(a, energy + ulong(a.energyVel)) += resultingAcceleration(a, pos, 1.0f, timestep);
     }
 }
+
+constant int MaxColors = 10;
+
+struct MetalPhysicsArgs
+{
+    long cpuToGpu;
+    ulong objects;
+    ulong operations;
+    ulong numOperations;
+    int operationCapacity;
+    uint numObjects;
+
+    int worldSizeX;
+    int worldSizeY;
+    float worldSizeFloatX;
+    float worldSizeFloatY;
+    float invWorldSizeX;
+    float invWorldSizeY;
+
+    float timestepSize;
+    float friction;
+    int numLayers;
+    int calcAngularForces;
+    float maxBindingDistance[MaxColors];
+
+    int objPos, objVel, objStiffness, objNumConnections, objFlags, objColor, objTemp1, objTemp2;
+    int objConnections, connectionStride, connectionDistance, connectionAngle;
+    int operationStride, opType, opObject1, opObject2, opTypeDelConnection;
+    int padding;
+
+    MetalLayer layers[MaxLayers];
+};
+
+inline float modulo(float value, float boundary)
+{
+    float result = value - boundary * floor(value / boundary);
+    if (result < 0.0f) {
+        result += boundary;
+    } else if (result >= boundary) {
+        result -= boundary;
+    }
+    return result;
+}
+
+inline float normalizedAngle(float angle, float base)
+{
+    angle = modulo(angle, 360.0f);
+    if (angle < base) {
+        angle += 360.0f;
+    }
+    if (angle >= base + 360.0f) {
+        angle -= 360.0f;
+    }
+    return angle;
+}
+
+template <typename Args>
+inline float2 correctPositionF(constant Args& a, float2 pos)
+{
+    int2 intPart = int2(floorInt(pos.x), floorInt(pos.y));
+    float2 fracPart = pos - float2(intPart);
+    intPart = int2(wrapCoordinate(intPart.x, a.worldSizeX), wrapCoordinate(intPart.y, a.worldSizeY));
+    return float2(intPart) + fracPart;
+}
+
+inline ulong physicsObject(constant MetalPhysicsArgs& a, uint index)
+{
+    return at<ulong>(a, a.objects + ulong(index) * 8);
+}
+
+inline ulong connectionField(constant MetalPhysicsArgs& a, ulong object, int index, int fieldOffset)
+{
+    return object + ulong(a.objConnections + index * a.connectionStride + fieldOffset);
+}
+
+inline void atomicAddFloat2(constant MetalPhysicsArgs& a, ulong address, float2 value)
+{
+    device atomic_float* target = reinterpret_cast<device atomic_float*>(address + ulong(a.cpuToGpu));
+    atomic_fetch_add_explicit(target, value.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(target + 1, value.y, memory_order_relaxed);
+}
+
+kernel void calcConnectionForces(constant MetalPhysicsArgs& a [[buffer(0)]], uint index [[thread_position_in_grid]])
+{
+    if (index >= a.numObjects) {
+        return;
+    }
+    ulong object = physicsObject(a, index);
+    int numConnections = int(at<uchar>(a, object + ulong(a.objNumConnections)));
+    if (numConnections == 0) {
+        return;
+    }
+    float2 objectPos = at<float2>(a, object + ulong(a.objPos));
+    float stiffness = at<float>(a, object + ulong(a.objStiffness));
+    float cellStiffnessSquared = stiffness * stiffness;
+    bool calcAngularForces = a.calcAngularForces != 0;
+
+    float2 force = float2(0, 0);
+    ulong lastObject = at<ulong>(a, connectionField(a, object, numConnections - 1, 0));
+    float2 prevDisplacement = correctedDirection(a, at<float2>(a, lastObject + ulong(a.objPos)) - objectPos);
+    float prevAngle = calcAngularForces ? angleOfVector(prevDisplacement) : 0.0f;
+
+    for (int i = 0; i < numConnections; ++i) {
+        ulong connectedObject = at<ulong>(a, connectionField(a, object, i, 0));
+        float connectedStiffness = at<float>(a, connectedObject + ulong(a.objStiffness));
+        float connectedObjectStiffnessSquared = connectedStiffness * connectedStiffness;
+
+        float2 displacement = correctedDirection(a, at<float2>(a, connectedObject + ulong(a.objPos)) - objectPos);
+        float actualDistance = vectorLength(displacement);
+        float bondDistance = at<float>(a, connectionField(a, object, i, a.connectionDistance));
+        float deviation = actualDistance - bondDistance;
+        float2 direction = actualDistance > NearZero ? displacement / actualDistance : float2(1.0f, 0.0f);
+        force = force + direction * deviation * (cellStiffnessSquared + connectedObjectStiffnessSquared) / 6;
+
+        if (calcAngularForces) {
+            int lastIndex = (i + numConnections - 1) % numConnections;
+            ulong lastConnectedObject = at<ulong>(a, connectionField(a, object, lastIndex, 0));
+            float referenceAngleFromPrevious = at<float>(a, connectionField(a, object, i, a.connectionAngle));
+
+            float2 r1 = float2(-prevDisplacement.y, prevDisplacement.x);  // quarter clockwise
+            float2 r2 = float2(displacement.y, -displacement.x);          // quarter counterclockwise
+
+            float angle = angleOfVector(displacement);
+            float theta = normalizedAngle(angle - prevAngle, 0.0f);
+            prevAngle = angle;
+
+            if (theta < referenceAngleFromPrevious) {
+                r1 *= -1.0f;
+                r2 *= -1.0f;
+            }
+            float g = 5e-4f * abs(normalizedAngle(theta - referenceAngleFromPrevious, -180.0f)) * cellStiffnessSquared;
+            float strength1 = g / max(r1.x * r1.x + r1.y * r1.y, 0.1f);
+            float strength2 = g / max(r2.x * r2.x + r2.y * r2.y, 0.1f);
+            float2 force2 = r1 * strength1;
+            float2 force1 = r2 * strength2;
+
+            atomicAddFloat2(a, connectedObject + ulong(a.objTemp1), force1);
+            atomicAddFloat2(a, lastConnectedObject + ulong(a.objTemp1), force2);
+            force -= force1 + force2;
+        }
+        prevDisplacement = displacement;
+    }
+    atomicAddFloat2(a, object + ulong(a.objTemp1), force);
+}
+
+kernel void verletPositionUpdate(constant MetalPhysicsArgs& a [[buffer(0)]], uint index [[thread_position_in_grid]])
+{
+    if (index >= a.numObjects) {
+        return;
+    }
+    ulong object = physicsObject(a, index);
+    device float2& pos = at<float2>(a, object + ulong(a.objPos));
+    float2 vel = at<float2>(a, object + ulong(a.objVel));
+    if ((at<uchar>(a, object + ulong(a.objFlags)) & 1) != 0) {
+        pos = correctPositionF(a, pos + vel * a.timestepSize);
+    } else {
+        device float2& temp1 = at<float2>(a, object + ulong(a.objTemp1));
+        pos = correctPositionF(a, pos + vel * a.timestepSize + temp1 * a.timestepSize * a.timestepSize / 2);
+        at<float2>(a, object + ulong(a.objTemp2)) = temp1;  // forces of the first step, for averaging
+        temp1 = float2(0, 0);
+    }
+}
+
+kernel void tearOverstretchedConnections(constant MetalPhysicsArgs& a [[buffer(0)]], uint index [[thread_position_in_grid]])
+{
+    if (index >= a.numObjects) {
+        return;
+    }
+    ulong object = physicsObject(a, index);
+    int numConnections = int(at<uchar>(a, object + ulong(a.objNumConnections)));
+    float2 objectPos = at<float2>(a, object + ulong(a.objPos));
+    int color = int(at<uchar>(a, object + ulong(a.objColor)));
+    for (int i = 0; i < numConnections; ++i) {
+        ulong connectedObject = at<ulong>(a, connectionField(a, object, i, 0));
+        if (connectedObject < object) {
+            continue;
+        }
+        float2 displacement = correctedDirection(a, at<float2>(a, connectedObject + ulong(a.objPos)) - objectPos);
+        int connectedColor = int(at<uchar>(a, connectedObject + ulong(a.objColor)));
+        float maxDistance = min(a.maxBindingDistance[color], a.maxBindingDistance[connectedColor]);
+        if (vectorLength(displacement) > maxDistance) {
+            device atomic_int* numOperations = reinterpret_cast<device atomic_int*>(a.numOperations + ulong(a.cpuToGpu));
+            int operationIndex = atomic_fetch_add_explicit(numOperations, 1, memory_order_relaxed);
+            if (operationIndex <= a.operationCapacity - 1) {
+                ulong operation = a.operations + ulong(operationIndex) * ulong(a.operationStride);
+                at<uchar>(a, operation + ulong(a.opType)) = uchar(a.opTypeDelConnection);
+                at<ulong>(a, operation + ulong(a.opObject1)) = object;
+                at<ulong>(a, operation + ulong(a.opObject2)) = connectedObject;
+            } else {
+                atomic_fetch_sub_explicit(numOperations, 1, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void verletVelocityUpdate(constant MetalPhysicsArgs& a [[buffer(0)]], uint index [[thread_position_in_grid]])
+{
+    if (index >= a.numObjects) {
+        return;
+    }
+    ulong object = physicsObject(a, index);
+    if ((at<uchar>(a, object + ulong(a.objFlags)) & 1) != 0) {
+        return;
+    }
+    float2 acceleration = (at<float2>(a, object + ulong(a.objTemp1)) + at<float2>(a, object + ulong(a.objTemp2))) / 2;
+    at<float2>(a, object + ulong(a.objVel)) += acceleration * a.timestepSize;
+}
+
+kernel void applyFriction(constant MetalPhysicsArgs& a [[buffer(0)]], uint index [[thread_position_in_grid]])
+{
+    if (index >= a.numObjects) {
+        return;
+    }
+    ulong object = physicsObject(a, index);
+    if ((at<uchar>(a, object + ulong(a.objFlags)) & 1) != 0) {
+        return;
+    }
+    float2 pos = at<float2>(a, object + ulong(a.objPos));
+    float friction = a.friction;
+    for (int i = 0; i < a.numLayers; ++i) {
+        constant MetalLayer& layer = a.layers[i];
+        if (layer.enabled != 0) {
+            float2 delta = correctedDirection(a, float2(layer.posX, layer.posY) - pos);
+            float weight = layerWeight(layer, delta);
+            friction = friction * weight + layer.value * (1.0f - weight);
+        }
+    }
+    device float2& vel = at<float2>(a, object + ulong(a.objVel));
+    vel = vel * (1.0f - friction);
+}
 )METAL";
 
     void fillLayers(MetalLayer* layers, SimulationParameters const& parameters);
@@ -910,6 +1172,100 @@ namespace
     {
         alien_apple::launch(nullptr, reinterpret_cast<void const*>(kernel), gridSize, blockSize, [kernel, data] { kernel(data); });
     }
+
+    void runOnCpu(void (*kernel)(SimulationData, bool), dim3 gridSize, dim3 blockSize, SimulationData const& data, bool flag)
+    {
+        alien_apple::launch(nullptr, reinterpret_cast<void const*>(kernel), gridSize, blockSize, [kernel, data, flag] { kernel(data, flag); });
+    }
+
+    MetalPhysicsArgs createPhysicsArgs(SimulationData const& data, bool calcAngularForces)
+    {
+        MetalPhysicsArgs result{};
+        result.cpuToGpu = alien_apple::metal::cpuToGpuDelta();
+
+        auto& objects = const_cast<SimulationData&>(data).entities.objects;
+        result.objects = reinterpret_cast<uint64_t>(objects.getArray());
+        result.numObjects = static_cast<uint32_t>(objects.getNumEntries());
+
+        auto const& operations = data.structuralOperations;
+        result.operations = reinterpret_cast<uint64_t>(*operations.getDataPointer());
+        result.numOperations = reinterpret_cast<uint64_t>(operations.getNumEntriesPointer());
+        result.operationCapacity = *operations.getSizePointer();
+
+        auto worldSize = data.world.getSize();
+        result.worldSizeX = worldSize.x;
+        result.worldSizeY = worldSize.y;
+        result.worldSizeFloatX = toFloat(worldSize.x);
+        result.worldSizeFloatY = toFloat(worldSize.y);
+        result.invWorldSizeX = 1.0f / result.worldSizeFloatX;
+        result.invWorldSizeY = 1.0f / result.worldSizeFloatY;
+
+        auto const& parameters = cudaSimulationParameters;
+        result.timestepSize = parameters.timestepSize.value;
+        result.friction = parameters.friction.baseValue;
+        result.numLayers = std::min(parameters.numLayers, MAX_LAYERS);
+        result.calcAngularForces = calcAngularForces ? 1 : 0;
+        for (int i = 0; i < MAX_COLORS; ++i) {
+            result.maxBindingDistance[i] = parameters.maxBindingDistance.value[i];
+        }
+        fillLayers(result.layers, parameters);
+        for (int i = 0; i < result.numLayers; ++i) {
+            result.layers[i].value = parameters.friction.layerValues[i].value;
+            result.layers[i].enabled = parameters.friction.layerValues[i].enabled ? 1 : 0;
+        }
+
+        result.objPos = offsetof(Object, pos);
+        result.objVel = offsetof(Object, vel);
+        result.objStiffness = offsetof(Object, stiffness);
+        result.objNumConnections = offsetof(Object, numConnections);
+        result.objFlags = offsetof(Object, flags);
+        result.objColor = offsetof(Object, color);
+        result.objTemp1 = offsetof(Object, tempValue1);
+        result.objTemp2 = offsetof(Object, tempValue2);
+        result.objConnections = offsetof(Object, connections);
+        result.connectionStride = sizeof(ObjectConnection);
+        result.connectionDistance = offsetof(ObjectConnection, distance);
+        result.connectionAngle = offsetof(ObjectConnection, angleFromPrevious);
+
+        result.operationStride = sizeof(StructuralOperation);
+        result.opType = offsetof(StructuralOperation, type);
+        result.opObject1 = offsetof(StructuralOperation, data) + offsetof(DelConnectionOperation, object1);
+        result.opObject2 = offsetof(StructuralOperation, data) + offsetof(DelConnectionOperation, object2);
+        result.opTypeDelConnection = static_cast<int>(StructuralOperation::Type::DelConnection);
+        return result;
+    }
+}
+
+bool alienTryLaunchOnGpu(void const* kernel, dim3 gridSize, dim3 blockSize, cudaStream_t stream, SimulationData const& data, bool const& flag)
+{
+    if (!alien_apple::metal::isAvailable() || getenv("ALIEN_METAL_KERNELS") != nullptr && std::strcmp(getenv("ALIEN_METAL_KERNELS"), "0") == 0) {
+        return false;
+    }
+    if (kernel == reinterpret_cast<void const*>(cudaNextTimestep_physics_calcConnectionForces)) {
+        alien_apple::recordOrRunOnGpu(stream, [data, flag, gridSize, blockSize] {
+            auto arguments = createPhysicsArgs(data, flag);
+            if (arguments.numObjects < minEntitiesForGpu()) {
+                runOnCpu(cudaNextTimestep_physics_calcConnectionForces, gridSize, blockSize, data, flag);
+                return;
+            }
+            alien_apple::metal::dispatch(MetalSource, "calcConnectionForces", arguments.numObjects, &arguments, sizeof(arguments));
+        });
+        return true;
+    }
+    if (kernel == reinterpret_cast<void const*>(cudaNextTimestep_physics_applyFriction)) {
+        alien_apple::recordOrRunOnGpu(stream, [data, flag, gridSize, blockSize] {
+            auto arguments = createPhysicsArgs(data, false);
+            if (arguments.numObjects < minEntitiesForGpu()) {
+                runOnCpu(cudaNextTimestep_physics_applyFriction, gridSize, blockSize, data, flag);
+                return;
+            }
+            alien_apple::metal::dispatch(MetalSource, "applyFriction", arguments.numObjects, &arguments, sizeof(arguments));
+            // The rest of the CUDA kernel runs on the CPU cores afterwards
+            runOnCpu(cudaNextTimestep_cellDecay, gridSize, blockSize, data, flag);
+        });
+        return true;
+    }
+    return false;
 }
 
 bool alienTryLaunchOnGpu(void const* kernel, dim3 gridSize, dim3 blockSize, cudaStream_t stream, SimulationData const& data)
@@ -947,6 +1303,32 @@ bool alienTryLaunchOnGpu(void const* kernel, dim3 gridSize, dim3 blockSize, cuda
             alien_apple::metal::dispatch(MetalSource, "calcFluidForces", arguments.numObjects, &arguments, sizeof(arguments));
             // The rest of the CUDA kernel runs on the CPU cores afterwards
             runOnCpu(cudaNextTimestep_physics_fillDensityGrids, gridSize, blockSize, data);
+        });
+        return true;
+    }
+    if (kernel == reinterpret_cast<void const*>(cudaNextTimestep_physics_verletPositionUpdate)) {
+        alien_apple::recordOrRunOnGpu(stream, [data, gridSize, blockSize] {
+            auto arguments = createPhysicsArgs(data, false);
+            if (arguments.numObjects < minEntitiesForGpu()) {
+                runOnCpu(cudaNextTimestep_physics_verletPositionUpdate, gridSize, blockSize, data);
+                return;
+            }
+            // Tearing reads the updated positions of the neighbors, so it is a dispatch of its own; dispatches run in order
+            alien_apple::metal::dispatch(MetalSource, "verletPositionUpdate", arguments.numObjects, &arguments, sizeof(arguments));
+            alien_apple::metal::dispatch(MetalSource, "tearOverstretchedConnections", arguments.numObjects, &arguments, sizeof(arguments));
+            // The rest of the CUDA kernel, on energy particles, runs on the CPU cores afterwards
+            runOnCpu(cudaNextTimestep_physics_splitHighEnergyParticles, gridSize, blockSize, data);
+        });
+        return true;
+    }
+    if (kernel == reinterpret_cast<void const*>(cudaNextTimestep_physics_verletVelocityUpdate)) {
+        alien_apple::recordOrRunOnGpu(stream, [data, gridSize, blockSize] {
+            auto arguments = createPhysicsArgs(data, false);
+            if (arguments.numObjects < minEntitiesForGpu()) {
+                runOnCpu(cudaNextTimestep_physics_verletVelocityUpdate, gridSize, blockSize, data);
+                return;
+            }
+            alien_apple::metal::dispatch(MetalSource, "verletVelocityUpdate", arguments.numObjects, &arguments, sizeof(arguments));
         });
         return true;
     }

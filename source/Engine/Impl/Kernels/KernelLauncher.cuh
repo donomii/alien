@@ -31,6 +31,7 @@ struct SimulationData;
 
 // Kernels with a Metal version run on the GPU (MetalKernels.cu); returns false for the others
 bool alienTryLaunchOnGpu(void const* kernel, dim3 gridSize, dim3 blockSize, cudaStream_t stream, SimulationData const& data);
+bool alienTryLaunchOnGpu(void const* kernel, dim3 gridSize, dim3 blockSize, cudaStream_t stream, SimulationData const& data, bool const& flag);
 template <typename... Args>
 bool alienTryLaunchOnGpu(void const*, dim3, dim3, cudaStream_t, Args const&...)
 {

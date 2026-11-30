@@ -25,4 +25,7 @@ namespace alien_apple::metal
 
     // Called by the runtime once the arena is reserved
     void registerArena(void* base, size_t size);
+
+    // Lets Metal allocate the arena, which the GPU accesses faster than memory wrapped afterwards; nullptr without Metal
+    void* allocateArena(size_t size);
 }

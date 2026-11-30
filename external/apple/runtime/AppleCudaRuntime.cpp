@@ -885,14 +885,20 @@ namespace
             // A third of the physical memory, as far as one Metal buffer may cover it
             _size = std::max<size_t>(size_t(4) << 30, physicalMemory() / 3);
             _size = std::min<size_t>(_size, size_t(28) << 30);
-            auto mapping = mmap(nullptr, _size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-            if (mapping == MAP_FAILED) {
-                fprintf(stderr, "alien apple runtime: could not reserve %zu bytes of device memory\n", _size);
-                abort();
+            auto arenaSetting = getenv("ALIEN_METAL_ARENA");
+            if (arenaSetting == nullptr || std::strcmp(arenaSetting, "mmap") != 0) {
+                _base = static_cast<char*>(alien_apple::metal::allocateArena(_size));
             }
-            _base = static_cast<char*>(mapping);
+            if (_base == nullptr) {
+                auto mapping = mmap(nullptr, _size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (mapping == MAP_FAILED) {
+                    fprintf(stderr, "alien apple runtime: could not reserve %zu bytes of device memory\n", _size);
+                    abort();
+                }
+                _base = static_cast<char*>(mapping);
+                alien_apple::metal::registerArena(_base, _size);
+            }
             _freeBlocks.emplace(0, _size);
-            alien_apple::metal::registerArena(_base, _size);
         }
 
         std::mutex _mutex;

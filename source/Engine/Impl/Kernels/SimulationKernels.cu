@@ -75,6 +75,20 @@ __global__ void cudaNextTimestep_physics_fillDensityGrids(SimulationData data)
     EnergyProcessor::updateGrid(data);
 }
 
+// The part of cudaNextTimestep_physics_verletPositionUpdate on energy particles, for the Apple build, where the object part
+// runs as Metal kernels
+__global__ void cudaNextTimestep_physics_splitHighEnergyParticles(SimulationData data)
+{
+    EnergyProcessor::splitHighEnergyParticles(data);
+}
+
+// The part of cudaNextTimestep_physics_applyFriction after the friction, for the Apple build, where the friction runs as a
+// Metal kernel
+__global__ void cudaNextTimestep_cellDecay(SimulationData data, bool isPreview)
+{
+    CellProcessor::decay(data, isPreview);
+}
+
 __global__ void cudaNextTimestep_physics_calcFluidBoundaryForces(SimulationData data)
 {
     ObjectProcessor::calcFluidBoundaryForces(data);
