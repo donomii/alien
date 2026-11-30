@@ -255,6 +255,11 @@ public:
     __device__ __inline__ T& at(int index) { return (*_data)[index]; }
     __device__ __inline__ T const& at(int index) const { return (*_data)[index]; }
 
+    // For the kernels of the Apple build's Metal backend, which add entries in place
+    __host__ __device__ __inline__ T** getDataPointer() const { return _data; }
+    __host__ __device__ __inline__ int* getNumEntriesPointer() const { return _numEntries; }
+    __host__ __device__ __inline__ int* getSizePointer() const { return _size; }
+
     // Returns index if successful, otherwise -1
     __device__ __inline__ int tryAddEntry(T const& entry)
     {

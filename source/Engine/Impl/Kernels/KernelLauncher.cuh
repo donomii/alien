@@ -27,10 +27,22 @@ struct LaunchConfig
 //
 // Call it through the KERNEL macro, which supplies the name for the trace: launchKernel(KERNEL(cudaFoo), config, data).
 #if defined(ALIEN_APPLE)
-// The Apple build runs kernels on the CPU cores (external/apple); the arguments are copied as a GPU launch copies them.
+struct SimulationData;
+
+// Kernels with a Metal version run on the GPU (MetalKernels.cu); returns false for the others
+bool alienTryLaunchOnGpu(void const* kernel, dim3 gridSize, dim3 blockSize, cudaStream_t stream, SimulationData const& data);
+template <typename... Args>
+bool alienTryLaunchOnGpu(void const*, dim3, dim3, cudaStream_t, Args const&...)
+{
+    return false;
+}
+
+// The others run on the CPU cores (external/apple); the arguments are copied as a GPU launch copies them.
 #define ALIEN_LAUNCH_KERNEL(kernel, config, stream, args) \
-    ::alien_apple::launch( \
-        stream, reinterpret_cast<void const*>(kernel), dim3(config.gridSize), dim3(config.blockSize), [kernel, args...] { kernel(args...); })
+    if (!alienTryLaunchOnGpu(reinterpret_cast<void const*>(kernel), dim3(config.gridSize), dim3(config.blockSize), stream, args...)) { \
+        ::alien_apple::launch( \
+            stream, reinterpret_cast<void const*>(kernel), dim3(config.gridSize), dim3(config.blockSize), [kernel, args...] { kernel(args...); }); \
+    }
 #else
 #define ALIEN_LAUNCH_KERNEL(kernel, config, stream, args) kernel<<<config.gridSize, config.blockSize, 0, stream>>>(args...)
 #endif

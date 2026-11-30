@@ -428,6 +428,9 @@ namespace alien_apple
 
     void recordOrRun(Stream* stream, std::function<void()> operation);
 
+    // For operations that only queue Metal dispatches (see metal_backend.h)
+    void recordOrRunOnGpu(Stream* stream, std::function<void()> operation);
+
     // Copies to or from host memory in device order: after the running kernels, as the legacy default stream of CUDA
     // orders them
     void copyInDeviceOrder(void* target, void const* source, size_t size);

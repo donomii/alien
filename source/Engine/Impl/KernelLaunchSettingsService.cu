@@ -46,8 +46,9 @@ KernelLaunchSettings KernelLaunchSettingsService::deriveFromDevice(int deviceNum
 int KernelLaunchSettingsService::calcNumBlocks(int multiProcessorCount) const
 {
 #if defined(ALIEN_APPLE)
-    // A multiprocessor is a CPU core here; a few blocks per core balance the load without per-block overhead
-    auto constexpr BlocksPerMultiProcessor = 16;
+    // A multiprocessor is a CPU core here. The entities of a block lie close together in the world, so dense regions make
+    // some blocks much more work than others; many small blocks keep all cores busy until the end of a kernel.
+    auto constexpr BlocksPerMultiProcessor = 64;
     auto constexpr MinBlocks = 64;
 #else
     auto constexpr BlocksPerMultiProcessor = 128;

@@ -65,6 +65,16 @@ __global__ void cudaNextTimestep_physics_calcFluidForces(SimulationData data)
     EnergyProcessor::updateGrid(data);
 }
 
+// The part of cudaNextTimestep_physics_calcFluidForces after the fluid forces, for the Apple build, where the fluid
+// forces run as a Metal kernel (MetalKernels.cu)
+__global__ void cudaNextTimestep_physics_fillDensityGrids(SimulationData data)
+{
+    ObjectProcessor::fillDensityGrid(data);
+    EnergyProcessor::fillDensityGrid(data);
+
+    EnergyProcessor::updateGrid(data);
+}
+
 __global__ void cudaNextTimestep_physics_calcFluidBoundaryForces(SimulationData data)
 {
     ObjectProcessor::calcFluidBoundaryForces(data);

@@ -83,6 +83,9 @@ public:
 
     __device__ __inline__ LightObject* getRecords() const { return _records.getArray(); }
 
+    // For the kernels of the Apple build's Metal backend, which read the grid in place
+    __host__ __device__ __inline__ int* getMapHead() const { return _mapHead; }
+
     __device__ __inline__ void resetRecordLink(int index) { _records.at(index).nextObjectIndex = -1; }
 
     __device__ __inline__ Object* getFirst(float2 const& pos) const

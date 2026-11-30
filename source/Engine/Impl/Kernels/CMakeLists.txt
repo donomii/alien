@@ -55,6 +55,7 @@ add_library(EngineKernels
     MapSectionCollector.cuh
     Math.cuh
     MemoryProcessor.cuh
+    MetalKernels.cu
     MuscleProcessor.cuh
     MutationProcessor.cuh
     NeuronProcessor.cuh

@@ -69,7 +69,7 @@ else()
 endif()
 
 if(ALIEN_APPLE)
-  project(alien-project LANGUAGES C CXX ASM)
+  project(alien-project LANGUAGES C CXX ASM OBJCXX)
 else()
   project(alien-project LANGUAGES C CXX)
 endif()
@@ -80,10 +80,13 @@ if(ALIEN_APPLE)
   # Compat runtime: CUDA API, kernel launches over the CPU cores, fibers for block barriers
   add_library(AppleCudaRuntime STATIC
       external/apple/runtime/AppleCudaRuntime.cpp
-      external/apple/runtime/ContextSwitch.S)
+      external/apple/runtime/ContextSwitch.S
+      external/apple/runtime/MetalBackend.mm)
   target_include_directories(AppleCudaRuntime PUBLIC
       ${CMAKE_CURRENT_SOURCE_DIR}/external/apple/compat
       ${CMAKE_CURRENT_SOURCE_DIR}/external/apple)
+  set_source_files_properties(external/apple/runtime/MetalBackend.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(AppleCudaRuntime PUBLIC "-framework Metal" "-framework Foundation")
   # The subdir CMakeLists link the bare "cudart" target
   add_library(cudart INTERFACE)
   target_link_libraries(cudart INTERFACE AppleCudaRuntime)

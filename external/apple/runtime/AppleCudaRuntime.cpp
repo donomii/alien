@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <unordered_map>
 #include <condition_variable>
 #include <cstdint>
@@ -32,6 +33,7 @@
 #include <unistd.h>
 
 #include <cuda_to_apple.h>
+#include <metal_backend.h>
 
 extern "C" void alien_apple_switch_context(void** saveStackPointer, void* newStackPointer);
 extern "C" void alien_apple_fiber_entry();
@@ -638,7 +640,20 @@ namespace alien_apple
         return result;
     }
 
+    // Runs a CPU operation after the queued GPU dispatches, which it may depend on
     void recordOrRun(Stream* stream, std::function<void()> operation)
+    {
+        if (stream != nullptr && stream->capture != nullptr) {
+            stream->capture->operations.emplace_back(std::move(operation));
+        } else {
+            std::lock_guard lock(deviceMutex());
+            metal::synchronize();
+            operation();
+        }
+    }
+
+    // Queues GPU dispatches without waiting for the ones before, which run in order on the GPU anyway
+    void recordOrRunOnGpu(Stream* stream, std::function<void()> operation)
     {
         if (stream != nullptr && stream->capture != nullptr) {
             stream->capture->operations.emplace_back(std::move(operation));
@@ -651,6 +666,7 @@ namespace alien_apple
     void copyInDeviceOrder(void* target, void const* source, size_t size)
     {
         std::lock_guard lock(deviceMutex());
+        metal::synchronize();
         if (size > 0) {
             std::memmove(target, source, size);
         }
@@ -728,6 +744,8 @@ cudaError_t cudaGetDevice(int* device)
 
 cudaError_t cudaDeviceSynchronize()
 {
+    std::lock_guard lock(alien_apple::deviceMutex());
+    alien_apple::metal::synchronize();
     return cudaSuccess;
 }
 
@@ -796,20 +814,103 @@ cudaError_t cudaMemGetInfo(size_t* freeMemory, size_t* totalMemory)
 
 namespace
 {
-    size_t constexpr AllocationHeader = 256;
+    // Device memory: one reserved address range, so that a single Metal buffer covers all of it (see metal_backend.h).
+    // Only touched pages are committed. Blocks are handed out first fit and merged with their neighbors when freed.
+    class Arena
+    {
+    public:
+        static Arena& get()
+        {
+            static Arena instance;
+            return instance;
+        }
+
+        void* allocate(size_t size)
+        {
+            size = (size + Alignment - 1) / Alignment * Alignment;
+            if (size == 0) {
+                size = Alignment;
+            }
+            std::lock_guard lock(_mutex);
+            for (auto it = _freeBlocks.begin(); it != _freeBlocks.end(); ++it) {
+                auto [offset, blockSize] = *it;
+                if (blockSize < size) {
+                    continue;
+                }
+                _freeBlocks.erase(it);
+                if (blockSize > size) {
+                    _freeBlocks.emplace(offset + size, blockSize - size);
+                }
+                _usedBlocks.emplace(offset, size);
+                return _base + offset;
+            }
+            return nullptr;
+        }
+
+        // Returns the size of the freed block
+        size_t free(void* pointer)
+        {
+            std::lock_guard lock(_mutex);
+            auto offset = static_cast<size_t>(static_cast<char*>(pointer) - _base);
+            auto used = _usedBlocks.find(offset);
+            if (used == _usedBlocks.end()) {
+                fprintf(stderr, "alien apple runtime: cudaFree of memory not from cudaMalloc\n");
+                abort();
+            }
+            auto size = used->second;
+            _usedBlocks.erase(used);
+
+            // The pages go back to the system; a later allocation gets zeroed pages again
+            madvise(_base + offset, size, MADV_FREE);
+
+            auto [it, inserted] = _freeBlocks.emplace(offset, size);
+            if (auto next = std::next(it); next != _freeBlocks.end() && it->first + it->second == next->first) {
+                it->second += next->second;
+                _freeBlocks.erase(next);
+            }
+            if (it != _freeBlocks.begin()) {
+                if (auto previous = std::prev(it); previous->first + previous->second == it->first) {
+                    previous->second += it->second;
+                    _freeBlocks.erase(it);
+                }
+            }
+            return size;
+        }
+
+    private:
+        static size_t constexpr Alignment = 256;
+
+        Arena()
+        {
+            // A third of the physical memory, as far as one Metal buffer may cover it
+            _size = std::max<size_t>(size_t(4) << 30, physicalMemory() / 3);
+            _size = std::min<size_t>(_size, size_t(28) << 30);
+            auto mapping = mmap(nullptr, _size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mapping == MAP_FAILED) {
+                fprintf(stderr, "alien apple runtime: could not reserve %zu bytes of device memory\n", _size);
+                abort();
+            }
+            _base = static_cast<char*>(mapping);
+            _freeBlocks.emplace(0, _size);
+            alien_apple::metal::registerArena(_base, _size);
+        }
+
+        std::mutex _mutex;
+        char* _base = nullptr;
+        size_t _size = 0;
+        std::map<size_t, size_t> _freeBlocks;  // offset -> size
+        std::unordered_map<size_t, size_t> _usedBlocks;
+    };
 }
 
 cudaError_t cudaMalloc(void** pointer, size_t size)
 {
-    void* block = nullptr;
-    if (posix_memalign(&block, AllocationHeader, size + AllocationHeader) != 0 || block == nullptr) {
-        *pointer = nullptr;
+    *pointer = Arena::get().allocate(size);
+    if (*pointer == nullptr) {
         tl_lastError = cudaErrorMemoryAllocation;
         return cudaErrorMemoryAllocation;
     }
-    *reinterpret_cast<size_t*>(block) = size;
-    g_allocatedBytes += size;
-    *pointer = static_cast<char*>(block) + AllocationHeader;
+    g_allocatedBytes += (size + 255) / 256 * 256;
     return cudaSuccess;
 }
 
@@ -820,9 +921,8 @@ cudaError_t cudaFree(void* pointer)
     }
     // Like on the GPU, freeing waits for the running operations, which may still use the memory
     std::lock_guard lock(alien_apple::deviceMutex());
-    auto block = static_cast<char*>(pointer) - AllocationHeader;
-    g_allocatedBytes -= *reinterpret_cast<size_t*>(block);
-    free(block);
+    alien_apple::metal::synchronize();
+    g_allocatedBytes -= Arena::get().free(pointer);
     return cudaSuccess;
 }
 
@@ -841,6 +941,7 @@ cudaError_t cudaMemcpyAsync(void* target, void const* source, size_t size, cudaM
 cudaError_t cudaMemset(void* target, int value, size_t size)
 {
     std::lock_guard lock(alien_apple::deviceMutex());
+    alien_apple::metal::synchronize();
     if (size > 0) {
         std::memset(target, value, size);
     }
@@ -856,6 +957,7 @@ cudaError_t cudaMemsetAsync(void* target, int value, size_t size, cudaStream_t s
 cudaError_t cudaMemset2D(void* target, size_t pitch, int value, size_t width, size_t height)
 {
     std::lock_guard lock(alien_apple::deviceMutex());
+    alien_apple::metal::synchronize();
     auto row = static_cast<char*>(target);
     for (size_t y = 0; y < height; ++y, row += pitch) {
         std::memset(row, value, width);
@@ -877,6 +979,8 @@ cudaError_t cudaStreamDestroy(cudaStream_t stream)
 
 cudaError_t cudaStreamSynchronize(cudaStream_t)
 {
+    std::lock_guard lock(alien_apple::deviceMutex());
+    alien_apple::metal::synchronize();
     return cudaSuccess;
 }
 
